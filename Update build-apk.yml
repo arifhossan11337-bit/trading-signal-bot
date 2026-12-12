@@ -1,0 +1,99 @@
+name: Build & Publish Android APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Extract Exported ZIP & Locate Android Project
+        shell: bash
+        run: |
+          if [ ! -f "settings.gradle.kts" ]; then
+            ZIP_FILE=$(find . -maxdepth 3 -name "*.zip" | head -n 1)
+            if [ -z "$ZIP_FILE" ]; then
+              echo "No settings.gradle.kts or .zip project archive found."
+              exit 1
+            fi
+            echo "Extracting $ZIP_FILE..."
+            mkdir -p ./extracted_project
+            unzip -o -q "$ZIP_FILE" -d ./extracted_project || python3 -m zipfile -e "$ZIP_FILE" ./extracted_project
+          fi
+
+          SETTINGS_PATH=$(find . -name "settings.gradle.kts" | head -n 1)
+          if [ -z "$SETTINGS_PATH" ]; then
+            echo "Could not locate settings.gradle.kts after extraction."
+            exit 1
+          fi
+          GRADLE_ROOT=$(dirname "$SETTINGS_PATH")
+          echo "PROJECT_DIR=$GRADLE_ROOT" >> "$GITHUB_ENV"
+          echo "Resolved Android project root: $GRADLE_ROOT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Configure Pre-installed Android SDK & Install Platform 35
+        shell: bash
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+
+          SDKMANAGER=$(command -v sdkmanager || find "$SDK_DIR/cmdline-tools" -name "sdkmanager" -type f 2>/dev/null | head -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "Installing Android cmdline-tools..."
+            mkdir -p "$SDK_DIR/cmdline-tools"
+            curl -sSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip
+            unzip -o -q /tmp/cmdline-tools.zip -d "$SDK_DIR/cmdline-tools"
+            rm -rf "$SDK_DIR/cmdline-tools/latest"
+            mv "$SDK_DIR/cmdline-tools/cmdline-tools" "$SDK_DIR/cmdline-tools/latest"
+            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+
+          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build Release APK
+        run: gradle -p "$PROJECT_DIR" assembleRelease --no-daemon
+
+      - name: Prepare Installable APK
+        run: |
+          APK_PATH=$(find "$PROJECT_DIR/app/build/outputs/apk/release" -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "Release APK not found."
+            exit 1
+          fi
+          cp "$APK_PATH" PO-OTC-Master-Scanner.apk
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PO-OTC-Master-Scanner-APK
+          path: PO-OTC-Master-Scanner.apk
+
+      - name: Publish Direct APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: PO OTC Master Scanner v1.0.${{ github.run_number }}
+          files: PO-OTC-Master-Scanner.apk
+          make_latest: true
